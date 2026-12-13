@@ -18,7 +18,101 @@
 - 半守护：5 秒巡检 `WorkerW` 并重挂（explorer 重启可自愈）；15 秒 JS 心跳，WebView2 卡死/崩溃自动重建。
 - 壁纸即网页：任意 HTML/CSS/JS/视频/WebGL，零构建，放进目录就能用。
 - 开机自启：只写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，不需要管理员。
-- 无外部资源依赖：托盘图标在运行时用代码画。
+- 图标资源内置：`icons/wall.svg` 生成 exe ico 与托盘 RGBA，都编译进二进制，运行时不依赖外部文件。
+
+### 1.1 怎么自己加一张壁纸（纯前端 · 完全离线）
+
+**不用改代码、不用编译、不用联网**：在 `assets\wallpapers\` 下新建一个目录就行。
+
+1. 托盘菜单 →「打开壁纸目录」，资源管理器会定位到 exe 同目录的 `assets\wallpapers\`（便携模式，跟着 exe 走）。
+2. 新建一个文件夹，**文件夹名就是壁纸 id**：建议只用小写字母、数字、短横线（别用空格、斜杠、中文）。
+3. 放一个 `index.html`（必需），可选放 `meta.json` 决定设置页里显示的名字：
+
+```
+assets\wallpapers\my-sky\
+├─ index.html          必需，入口
+├─ meta.json           可选：{"name": "我的星空", "author": "me", "description": "…"}
+├─ style.css / main.js 可选，随便拆
+└─ bg.png / bg.mp4 / font.woff2 …   可选，全部本地文件
+```
+
+4. 托盘 →「打开设置」，列表里立刻能看到它，点一下立即切换。**不用重启**：每次打开设置、或点设置页里的
+   「重新加载」，都会重新扫描目录（响应里带最新的壁纸列表）；托盘「重新加载壁纸」只是让当前壁纸重新读一遍资源。
+
+最小可用壁纸（复制进 `my-sky\index.html` 就能跑，含 DPR、resize 和 30fps 的省电写法）：
+
+```html
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #04060e; }
+      canvas { display: block; width: 100%; height: 100%; }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <script>
+      // 纯本地、零依赖：不联网、不用构建工具。
+      const ctx = document.getElementById('c').getContext('2d');
+      let w = 0, h = 0, dpr = 1;
+
+      function resize() {
+        w = innerWidth; h = innerHeight;
+        dpr = Math.min(devicePixelRatio || 1, 1.5);   // 4K/多屏别把显存撑爆
+        ctx.canvas.width = Math.round(w * dpr);
+        ctx.canvas.height = Math.round(h * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      addEventListener('resize', resize);
+
+      let last = 0;
+      function frame(now) {
+        requestAnimationFrame(frame);
+        if (now - last < 31) return;                  // 30fps 足够，省一半 CPU
+        last = now;
+        const t = now / 1000;
+
+        ctx.fillStyle = '#04060e';
+        ctx.fillRect(0, 0, w, h);
+
+        // ↓ 换成你自己的画面；图片/WebGL/视频都行
+        const x = w * (0.5 + 0.3 * Math.cos(t * 0.2));
+        ctx.fillStyle = 'rgba(120, 200, 255, 0.8)';
+        ctx.beginPath();
+        ctx.arc(x, h / 2, 40, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      resize();
+      requestAnimationFrame(frame);
+    </script>
+  </body>
+</html>
+```
+
+离线壁纸的硬约束（踩过就懂了）：
+
+- **只引用本地相对路径**（`./bg.png`）。页面由 `http://wall.localhost/wp/<id>/index.html` 提供，
+  等价于一个同源静态站点，`fetch('./data.json')`、ES module、字体都能用；但别引外网 CDN（离线时加载不出来，还会拖慢启动）。
+- 支持的资源后缀：`html/css/js/mjs/json/svg/png/jpg/jpeg/webp/gif/ico/woff2/woff/ttf/mp4/webm/mp3`，其他后缀会当二进制流返回。
+- **点击穿透**：壁纸窗口永远收不到鼠标/键盘事件，不要做交互式 UI。
+- 视频/音频默认被静音（穿透窗口拿不到 autoplay 需要的用户手势）；真要出声得在设置里关掉「静音」。
+- **不要**用 `prefers-reduced-motion` 关动画：系统开了「减少动画」时页面会命中它，壁纸直接静止（详见第 5 节）。
+- 多显示器：每个屏幕一个窗口，各自按 `innerWidth/innerHeight` 布局；按物理像素铺满由程序负责，你只管画。
+- 省资源三件套：`dpr` 上限 1.5、30fps 上限、把渐变/大贴图缓存起来别每帧新建（参考 `deep-space` 的做法）。
+- 想在壁纸里显示本程序占用（CPU/内存），定义 `window.__wallStats = (s) => …` 即可，Rust 每 5 秒推 `{cpu, mem}`；
+  现成的时钟 + 占用 HUD 直接照抄 `deep-space` 和 `demo-neon` 的 `.hud`。
+
+视频壁纸就一行：
+
+```html
+<video autoplay loop muted playsinline src="./bg.mp4"
+  style="position:fixed;inset:0;width:100%;height:100%;object-fit:cover"></video>
+```
+
+更细的规范（自定义协议、编码、HUD 细节）见第 5 节，壁纸不显示/黑屏看第 11 节故障排查。
 
 ## 2. 环境要求
 
@@ -98,6 +192,9 @@ wall-portable.zip
 4. 退出只能在托盘菜单里点 **退出 wall**；设置窗口点 × 只是隐藏。
 
 ## 5. 壁纸包规范
+
+> 只想加一张壁纸？先看 **1.1 怎么自己加一张壁纸（纯前端 · 完全离线）**（三步 + 可复制的最小示例）。
+> 本节补齐剩下所有规则。
 
 在 `assets\wallpapers\` 下新建文件夹，就是一个壁纸包：
 
