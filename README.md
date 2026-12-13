@@ -196,9 +196,18 @@ powershell -File icons\render-icons.ps1   # 需要 Chrome 渲染 SVG
 
 | 产物 | 用途 |
 | --- | --- |
-| `icons\wall.ico` | 7 个尺寸（16–256）的经典 BMP 条目，`build.rs` 用 windres 编进 exe |
+| `icons\wall.ico` | 16 / 32 / 48 / 256 四个关键尺寸，`build.rs` 用 windres 编进 exe（约 105KB） |
 | `icons\tray-64.rgba` | 64×64 原始 RGBA，`tray.rs` 里 `include_bytes!` 给托盘（运行时不依赖外部文件） |
 | `icons\icon-*.png` | 预览/文档用 |
+
+**为什么不是只嵌一张图**：Windows 会按场景挑最接近的尺寸——16（小图标/标题栏）、
+20/24（125%/150% 缩放下的托盘和任务栏）、32（任务栏）、48（中图标）、256（大图标视图）。
+只给一张 256 的话，其余都是缩放出来的，16px 会糊成一团；所以至少要 16/32/48/256 四个。
+
+**为什么不塞满所有尺寸**：中间尺寸（20/24/40/64/128）由系统从最近的尺寸缩放，肉眼差别可以忽略。
+另外小尺寸用经典 BMP 条目（每张 2–9KB），只有 256 用 PNG 压缩条目（windres 2.4x 和
+Vista+ 资源管理器都支持），把这一项从 263KB 压到 92KB——整套图标 105KB，
+exe 相比"7 个尺寸全 BMP"少长 250KB 左右。
 
 `build.rs` 在构建时找 `windres`（`WINDRES` 环境变量 → MSYS2 常见路径 → PATH），
 把 `icons\wall.rc`（图标 + VERSIONINFO 版本信息）编成 COFF 对象后用
@@ -375,7 +384,7 @@ assets/
   wallpapers/         壁纸包
 icons/
   wall.svg            图标源文件
-  wall.ico            exe 图标（16–256）
+  wall.ico            exe 图标（16/32/48/256）
   wall.rc             windres 资源脚本（图标 + 版本信息）
   tray-64.rgba        托盘图标（原始 RGBA）
   render-icons.ps1    SVG → ico / png / rgba

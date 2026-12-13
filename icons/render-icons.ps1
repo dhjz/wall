@@ -19,7 +19,9 @@ Add-Type -AssemblyName System.Drawing
 $here = $PSScriptRoot
 $svg = Join-Path $here 'wall.svg'
 $master = Join-Path $here 'icon-512.png'
-$sizes = @(16, 24, 32, 48, 64, 128, 256)
+# Windows 实际会取这些尺寸：16（小图标/标题栏）、32（任务栏）、48（中图标）、256（大图标/高 DPI）。
+# 中间尺寸（20/24/40/64/128）由系统按最近的尺寸缩放，肉眼几乎看不出差别，没必要全塞。
+$sizes = @(16, 32, 48, 256)
 
 if (-not (Test-Path $Chrome)) {
     throw "找不到 Chrome：$Chrome（SVG 需要它来渲染）"
@@ -122,7 +124,9 @@ function Get-DibAnd([System.Drawing.Bitmap]$bmp) {
     return , $out
 }
 
-# --- 4. 各尺寸 PNG + wall.ico（经典 BMP 条目，windres/资源管理器都认） ----------
+# --- 4. 各尺寸 PNG + wall.ico -----------------------------------------------------
+# 小尺寸（16/32/48）用经典 BMP 条目（体积极小且兼容性最好）；
+# 256 用 PNG 压缩条目：windres 2.4x 支持，比 BMP 省 170KB+，资源管理器（Vista+）也认。
 $bitmaps = @()
 foreach ($s in $sizes) {
     $b = Scale-To $masterBmp $s
@@ -130,15 +134,14 @@ foreach ($s in $sizes) {
     $bitmaps += $b
 }
 
-$ms = New-Object System.IO.MemoryStream
-$bw = New-Object System.IO.BinaryWriter($ms)
-$bw.Write([UInt16]0)              # reserved
-$bw.Write([UInt16]1)              # type = icon
-$bw.Write([UInt16]$bitmaps.Count)
-
-$bitmapData = @()
-$offset = 6 + 16 * $bitmaps.Count
+$entries = @()
 foreach ($b in $bitmaps) {
+    if ($b.Width -ge 128) {
+        $png = [IO.File]::ReadAllBytes((Join-Path $here "icon-$($b.Width).png"))
+        $entries += , @{ W = $b.Width; H = $b.Height; Data = $png }
+        continue
+    }
+
     $xor = Get-DibXor $b
     $and = Get-DibAnd $b
 
@@ -159,20 +162,29 @@ foreach ($b in $bitmaps) {
     $dibBytes = $dib.ToArray()
     $dw.Dispose(); $dib.Dispose()
 
-    $bw.Write([byte]($(if ($b.Width -ge 256) { 0 } else { $b.Width })))
-    $bw.Write([byte]($(if ($b.Height -ge 256) { 0 } else { $b.Height })))
+    $entries += , @{ W = $b.Width; H = $b.Height; Data = $dibBytes }
+}
+
+$ms = New-Object System.IO.MemoryStream
+$bw = New-Object System.IO.BinaryWriter($ms)
+$bw.Write([UInt16]0)              # reserved
+$bw.Write([UInt16]1)              # type = icon
+$bw.Write([UInt16]$entries.Count)
+
+$offset = 6 + 16 * $entries.Count
+foreach ($e in $entries) {
+    $bw.Write([byte]($(if ($e.W -ge 256) { 0 } else { $e.W })))
+    $bw.Write([byte]($(if ($e.H -ge 256) { 0 } else { $e.H })))
     $bw.Write([byte]0)                    # colorCount
     $bw.Write([byte]0)                    # reserved
     $bw.Write([UInt16]1)                  # planes
     $bw.Write([UInt16]32)                 # bitCount
-    $bw.Write([UInt32]$dibBytes.Length)
+    $bw.Write([UInt32]$e.Data.Length)
     $bw.Write([UInt32]$offset)
-    $offset += $dibBytes.Length
-
-    $bitmapData += , $dibBytes
+    $offset += $e.Data.Length
 }
 
-foreach ($d in $bitmapData) { $bw.Write($d) }
+foreach ($e in $entries) { $bw.Write([byte[]]$e.Data) }
 $bw.Flush()
 [IO.File]::WriteAllBytes((Join-Path $here 'wall.ico'), $ms.ToArray())
 $bw.Dispose(); $ms.Dispose()
