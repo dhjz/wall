@@ -1,0 +1,515 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! wall —— Rust + WebView2 动态桌面壁纸。
+//!
+//! 架构：
+//! - 主线程独占所有 HWND / WebView（tao 事件循环）；
+//! - 每台显示器一个壁纸窗口，窗口被 SetParent 进 WorkerW，位于桌面图标下层；
+//! - 壁纸窗口点击穿透，不抢焦点，不进 Alt+Tab；
+//! - 托盘 + 设置窗口控制一切，配置写在 exe 同目录 config.json；
+//! - 半守护：5s 巡检 WorkerW 并重挂，15s JS 心跳缺失则重建 WebView。
+
+#[cfg(not(windows))]
+compile_error!("wall 目前只支持 Windows（依赖 WorkerW 桌面窗口层级）。");
+
+mod autostart;
+mod config;
+mod desktop;
+mod procstat;
+mod protocol;
+mod settings_window;
+mod tray;
+mod wallpaper;
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::json;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tray_icon::menu::MenuEvent;
+use tray_icon::TrayIconEvent;
+
+use crate::config::Config;
+use crate::procstat::Sampler;
+use crate::settings_window::SettingsWindow;
+use crate::wallpaper::WallpaperWindow;
+
+pub enum UserEvent {
+    /// 设置页通过 window.ipc.postMessage 发来的 JSON 字符串。
+    Ipc(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct IpcMsg {
+    cmd: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    value: Option<bool>,
+}
+
+fn main() {
+    init_logging();
+    log::info!(
+        "wall {} 启动 · {}",
+        env!("CARGO_PKG_VERSION"),
+        config::exe_dir().display()
+    );
+
+    desktop::set_dpi_awareness();
+
+    if !desktop::single_instance() {
+        log::warn!("已有实例在运行，退出本次启动");
+        return;
+    }
+
+    let cfg = Config::load_or_init();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let mut app = App::new(cfg, proxy);
+
+    event_loop.run(move |event, target, control_flow| {
+        match event {
+            Event::NewEvents(StartCause::Init) => app.boot(target),
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.tick(target),
+            Event::NewEvents(_) => app.pump(target, control_flow),
+            Event::UserEvent(UserEvent::Ipc(body)) => app.handle_ipc(body, target),
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                window_id,
+                ..
+            } => app.on_close(window_id),
+            Event::LoopDestroyed => app.shutdown(),
+            _ => {}
+        }
+
+        if !matches!(*control_flow, ControlFlow::Exit) {
+            *control_flow = ControlFlow::WaitUntil(app.next_tick);
+        }
+    });
+}
+
+fn init_logging() {
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(config::log_path())
+    {
+        builder.target(env_logger::Target::Pipe(Box::new(file)));
+    }
+    let _ = builder.try_init();
+}
+
+struct App {
+    cfg: Config,
+    proxy: EventLoopProxy<UserEvent>,
+    tray: Option<tray::Tray>,
+    wallpapers: Vec<WallpaperWindow>,
+    settings: Option<SettingsWindow>,
+    workerw: isize,
+    next_tick: Instant,
+    ticks: u64,
+    beat: Arc<AtomicU32>,
+    beat_waiting: bool,
+    stats: Sampler,
+    layout: Vec<(i32, i32, u32, u32)>,
+}
+
+impl App {
+    fn new(cfg: Config, proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self {
+            cfg,
+            proxy,
+            tray: None,
+            wallpapers: Vec::new(),
+            settings: None,
+            workerw: 0,
+            next_tick: Instant::now() + Duration::from_secs(5),
+            ticks: 0,
+            beat: Arc::new(AtomicU32::new(0)),
+            beat_waiting: false,
+            stats: Sampler::new(),
+            layout: Vec::new(),
+        }
+    }
+
+    fn boot(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        self.workerw = desktop::find_workerw();
+        if self.workerw == 0 {
+            log::error!("未找到 WorkerW / Progman，壁纸可能无法贴到桌面");
+        } else {
+            log::info!("WorkerW = {:#x}", self.workerw);
+        }
+
+        if self.cfg.autostart && !autostart::points_to_current_exe() {
+            if let Err(e) = autostart::set(true) {
+                log::warn!("修正开机自启路径失败: {e:#}");
+            }
+        }
+
+        self.tray = match tray::create(&self.cfg) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::error!("托盘创建失败: {e:#}");
+                None
+            }
+        };
+
+        self.spawn_wallpapers(target);
+        self.layout = layout_signature(target);
+        self.next_tick = Instant::now() + Duration::from_secs(5);
+        log::info!("启动完成，壁纸窗口数 = {}", self.wallpapers.len());
+    }
+
+    fn spawn_wallpapers(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        self.wallpapers.clear();
+        if self.workerw == 0 {
+            self.workerw = desktop::find_workerw();
+        }
+        let monitors: Vec<_> = target.available_monitors().collect();
+        if monitors.is_empty() {
+            log::error!("未枚举到任何显示器");
+            return;
+        }
+        for monitor in &monitors {
+            match WallpaperWindow::new(target, &self.cfg, monitor, self.workerw) {
+                Ok(w) => self.wallpapers.push(w),
+                Err(e) => log::error!("显示器 {:?} 壁纸创建失败: {e:#}", monitor.name()),
+            }
+        }
+        self.apply_pause();
+    }
+
+    fn rebuild(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        log::info!("重建全部壁纸窗口");
+        self.beat_waiting = false;
+        self.spawn_wallpapers(target);
+        self.layout = layout_signature(target);
+    }
+
+    fn tick(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        self.ticks += 1;
+
+        let layout = layout_signature(target);
+        if !self.layout.is_empty() && layout != self.layout {
+            // 半守护：分辨率/缩放/热插拔不自动重建，避免用户中途看到闪屏。
+            log::warn!("显示器布局变化，半守护模式不自动重建，请重启 wall");
+            if let Some(t) = &self.tray {
+                t.set_tooltip("wall · 显示器布局变化，请重启");
+            }
+            self.layout = layout;
+        }
+
+        let workerw = desktop::find_workerw();
+        if workerw != 0 {
+            self.workerw = workerw;
+        }
+        for w in &mut self.wallpapers {
+            w.ensure_attached(self.workerw);
+        }
+
+        if self.ticks % 3 == 0 {
+            self.check_heartbeat(target);
+        }
+
+        // 5s 一次，窗口正好等于 CPU 采样窗口。
+        self.stats.poll();
+        self.push_stats();
+
+        self.next_tick = Instant::now() + Duration::from_secs(5);
+    }
+
+    /// 把进程占用推给每个壁纸页面（页面自己决定怎么显示）。
+    fn push_stats(&self) {
+        let Some(s) = self.stats.latest() else {
+            return;
+        };
+        let js = format!(
+            "window.__wallStats&&window.__wallStats({{cpu:{:.1},mem:{}}});",
+            s.cpu_percent, s.mem_mb
+        );
+        log::debug!(
+            "占用采样: cpu={:.1}% mem={}MB ({} 个壁纸页)",
+            s.cpu_percent,
+            s.mem_mb,
+            self.wallpapers.len()
+        );
+        for w in &self.wallpapers {
+            if let Err(e) = w.webview.evaluate_script(&js) {
+                log::debug!("推送占用数据失败: {e}");
+            }
+        }
+    }
+
+    fn check_heartbeat(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        if self.wallpapers.is_empty() {
+            return;
+        }
+
+        if self.beat_waiting {
+            let got = self.beat.load(Ordering::Relaxed);
+            let total = self.wallpapers.len() as u32;
+            if got < total {
+                log::warn!("WebView2 心跳缺失（{got}/{total}），重建壁纸窗口");
+                self.rebuild(target);
+                return;
+            }
+        }
+
+        self.beat.store(0, Ordering::Relaxed);
+        self.beat_waiting = true;
+        for w in &self.wallpapers {
+            let beat = Arc::clone(&self.beat);
+            if let Err(e) = w.webview.evaluate_script_with_callback(
+                "String(window.__wall_beat=(window.__wall_beat||0)+1)",
+                move |_| {
+                    beat.fetch_add(1, Ordering::Relaxed);
+                },
+            ) {
+                log::debug!("心跳发送失败: {e}");
+            }
+        }
+    }
+
+    fn pump(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        control_flow: &mut ControlFlow,
+    ) {
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            let id = event.id().0.clone();
+            log::debug!("托盘菜单: {id}");
+            match id.as_str() {
+                tray::ID_OPEN => self.open_settings(target),
+                tray::ID_RELOAD => self.rebuild(target),
+                tray::ID_PAUSE => {
+                    self.cfg.pause = !self.cfg.pause;
+                    self.apply_pause();
+                    self.persist();
+                }
+                tray::ID_MUTE => {
+                    self.cfg.muted = !self.cfg.muted;
+                    self.apply_mute();
+                    self.persist();
+                }
+                tray::ID_AUTOSTART => {
+                    let want = !self.cfg.autostart;
+                    match autostart::set(want) {
+                        Ok(()) => self.cfg.autostart = want,
+                        Err(e) => log::error!("切换开机自启失败: {e:#}"),
+                    }
+                    self.persist();
+                }
+                tray::ID_FOLDER => self.open_wallpapers_dir(),
+                tray::ID_QUIT => {
+                    log::info!("托盘退出");
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+                _ => {}
+            }
+            self.sync_tray();
+            self.push_state();
+        }
+
+        while TrayIconEvent::receiver().try_recv().is_ok() {}
+    }
+
+    fn handle_ipc(&mut self, body: String, target: &EventLoopWindowTarget<UserEvent>) {
+        let msg = match serde_json::from_str::<IpcMsg>(&body) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("IPC 解析失败: {e} · {body}");
+                return;
+            }
+        };
+        let IpcMsg { cmd, id, value } = msg;
+
+        let reply = match cmd.as_str() {
+            "init" | "list" => json!({ "ok": true, "state": self.state_json() }),
+
+            "set" => {
+                let want = id.unwrap_or_default();
+                if config::find_wallpaper(&want).is_some() {
+                    self.cfg.wallpaper = want;
+                    self.reload_all();
+                    self.persist();
+                    json!({ "ok": true, "state": self.state_json() })
+                } else {
+                    json!({ "ok": false, "error": format!("壁纸包不存在: {want}") })
+                }
+            }
+
+            "mute" => {
+                self.cfg.muted = value.unwrap_or(true);
+                self.apply_mute();
+                self.persist();
+                self.sync_tray();
+                json!({ "ok": true, "state": self.state_json() })
+            }
+
+            "pause" => {
+                self.cfg.pause = value.unwrap_or(false);
+                self.apply_pause();
+                self.persist();
+                self.sync_tray();
+                json!({ "ok": true, "state": self.state_json() })
+            }
+
+            "autostart" => {
+                let want = value.unwrap_or(false);
+                match autostart::set(want) {
+                    Ok(()) => {
+                        self.cfg.autostart = want;
+                        self.persist();
+                        self.sync_tray();
+                        json!({ "ok": true, "state": self.state_json() })
+                    }
+                    Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+                }
+            }
+
+            "reload" => {
+                self.rebuild(target);
+                json!({ "ok": true, "state": self.state_json() })
+            }
+
+            "openFolder" => {
+                self.open_wallpapers_dir();
+                json!({ "ok": true })
+            }
+
+            "close" => {
+                if let Some(s) = &self.settings {
+                    s.window.set_visible(false);
+                }
+                json!({ "ok": true })
+            }
+
+            other => json!({ "ok": false, "error": format!("未知命令: {other}") }),
+        };
+
+        if let Some(s) = &self.settings {
+            let js = format!("window.__wall&&window.__wall.onReply({reply});");
+            if let Err(e) = s.webview.evaluate_script(&js) {
+                log::debug!("IPC 回包失败: {e}");
+            }
+        }
+    }
+
+    fn open_settings(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        if self.settings.is_none() {
+            match settings_window::create(target, self.proxy.clone()) {
+                Ok(s) => self.settings = Some(s),
+                Err(e) => {
+                    log::error!("设置窗口创建失败: {e:#}");
+                    return;
+                }
+            }
+        }
+        if let Some(s) = &self.settings {
+            s.window.set_visible(true);
+            s.window.set_focus();
+        }
+        self.push_state();
+    }
+
+    fn on_close(&mut self, window_id: tao::window::WindowId) {
+        // 设置窗口点 × 只隐藏；退出统一走托盘。
+        if let Some(s) = &self.settings {
+            if s.window.id() == window_id {
+                s.window.set_visible(false);
+            }
+        }
+    }
+
+    fn apply_pause(&mut self) {
+        for w in &self.wallpapers {
+            w.set_visible(!self.cfg.pause);
+        }
+    }
+
+    fn apply_mute(&mut self) {
+        let muted = self.cfg.muted;
+        let js = format!(
+            "window.__WALL_MUTED={muted};document.querySelectorAll('video,audio').forEach(function(e){{e.muted={muted};}});",
+            muted = muted
+        );
+        for w in &self.wallpapers {
+            let _ = w.webview.evaluate_script(&js);
+        }
+    }
+
+    fn reload_all(&mut self) {
+        for w in &self.wallpapers {
+            w.load(&self.cfg);
+        }
+        // 页面刚重载，直接把上一次的采样推过去，HUD 不用空等 5s。
+        self.push_stats();
+    }
+
+    fn persist(&self) {
+        if let Err(e) = self.cfg.save() {
+            log::error!("保存配置失败: {e:#}");
+        }
+    }
+
+    fn sync_tray(&self) {
+        if let Some(t) = &self.tray {
+            t.sync(&self.cfg);
+        }
+    }
+
+    fn push_state(&self) {
+        if let Some(s) = &self.settings {
+            let js = format!(
+                "window.__wall&&window.__wall.onState({});",
+                self.state_json()
+            );
+            let _ = s.webview.evaluate_script(&js);
+        }
+    }
+
+    fn open_wallpapers_dir(&self) {
+        let dir = config::wallpapers_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Err(e) = std::process::Command::new("explorer").arg(&dir).spawn() {
+            log::error!("打开壁纸目录失败: {e}");
+        }
+    }
+
+    fn state_json(&self) -> serde_json::Value {
+        json!({
+            "wallpaper": &self.cfg.wallpaper,
+            "muted": self.cfg.muted,
+            "autostart": self.cfg.autostart,
+            "pause": self.cfg.pause,
+            "version": env!("CARGO_PKG_VERSION"),
+            "root": config::wallpapers_dir().display().to_string(),
+            "wallpapers": config::list_wallpapers(),
+        })
+    }
+
+    fn shutdown(&self) {
+        log::info!("退出，保存配置");
+        if let Err(e) = self.cfg.save() {
+            log::error!("退出时保存配置失败: {e:#}");
+        }
+    }
+}
+
+fn layout_signature(target: &EventLoopWindowTarget<UserEvent>) -> Vec<(i32, i32, u32, u32)> {
+    target
+        .available_monitors()
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            (p.x, p.y, s.width, s.height)
+        })
+        .collect()
+}

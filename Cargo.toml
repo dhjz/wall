@@ -1,0 +1,25 @@
+[package]
+name = "wall"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Rust + WebView2 动态桌面壁纸"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+env_logger = "0.11"
+log = "0.4"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.38"
+tray-icon = "0.28"
+wry = "0.58"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

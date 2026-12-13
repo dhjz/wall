@@ -1,0 +1,33 @@
+/* wall.exe 的 Windows 资源：图标 + 版本信息。
+   build.rs 会用 windres 把它编译成 COFF 对象再链接进 exe。 */
+
+1 ICON "wall.ico"
+
+1 VERSIONINFO
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "wall"
+            VALUE "FileDescription",  "wall - dynamic desktop wallpaper"
+            VALUE "FileVersion",      "0.1.0"
+            VALUE "InternalName",     "wall"
+            VALUE "OriginalFilename", "wall.exe"
+            VALUE "ProductName",      "wall"
+            VALUE "ProductVersion",   "0.1.0"
+            VALUE "LegalCopyright",   "MIT License"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

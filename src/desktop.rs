@@ -1,0 +1,237 @@
+//! Win32 桌面层级操作：把窗口挂到桌面图标下层的 WorkerW。
+//!
+//! 这里刻意手写 FFI，不依赖 `windows` crate 的版本化 API，
+//! 避免 crate 升级导致的签名飘移。
+
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+use std::ptr::null;
+
+pub type Hwnd = isize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+const GWL_STYLE: i32 = -16;
+const GWL_EXSTYLE: i32 = -20;
+
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+const WS_BORDER: u32 = 0x0080_0000;
+const WS_DLGFRAME: u32 = 0x0040_0000;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+
+const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
+const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const SW_HIDE: i32 = 0;
+const SW_SHOW: i32 = 5;
+const SMTO_ABORTIFHUNG: u32 = 0x0002;
+const HWND_BOTTOM: Hwnd = 1;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+#[link(name = "user32")]
+extern "system" {
+    fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> Hwnd;
+    fn FindWindowExW(
+        hWndParent: Hwnd,
+        hWndChildAfter: Hwnd,
+        lpszClass: *const u16,
+        lpszWindow: *const u16,
+    ) -> Hwnd;
+    fn EnumWindows(lpEnumFunc: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>, lParam: isize)
+        -> i32;
+    fn SetParent(hWndChild: Hwnd, hWndNewParent: Hwnd) -> Hwnd;
+    fn GetParent(hWnd: Hwnd) -> Hwnd;
+    fn SetWindowLongPtrW(hWnd: Hwnd, nIndex: i32, dwNewLong: isize) -> isize;
+    fn GetWindowLongPtrW(hWnd: Hwnd, nIndex: i32) -> isize;
+    fn SetWindowPos(
+        hWnd: Hwnd,
+        hWndInsertAfter: Hwnd,
+        X: i32,
+        Y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
+    fn ShowWindow(hWnd: Hwnd, nCmdShow: i32) -> i32;
+    fn IsWindow(hWnd: Hwnd) -> i32;
+    fn SendMessageTimeoutW(
+        hWnd: Hwnd,
+        Msg: u32,
+        wParam: usize,
+        lParam: isize,
+        fuFlags: u32,
+        uTimeout: u32,
+        lpdwResult: *mut usize,
+    ) -> isize;
+    fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    fn SetProcessDPIAware() -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: i32, lpName: *const u16) -> isize;
+    fn GetLastError() -> u32;
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 进程级 Per-Monitor-V2 DPI 感知，必须在建窗前调用。
+pub fn set_dpi_awareness() {
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDPIAware();
+        }
+    }
+}
+
+/// 单实例：拿命名互斥体。重复启动返回 false。
+///
+/// 互斥体句柄故意泄漏，跟随进程生命周期释放。
+pub fn single_instance() -> bool {
+    unsafe {
+        let name = wide("Local\\wall-portable-single");
+        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        if handle == 0 {
+            // 创建失败时不阻断启动，宁可多开也不要起不来。
+            return true;
+        }
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+struct EnumCtx {
+    defview_parent: Hwnd,
+}
+
+unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
+    let ctx = &mut *(lparam as *mut EnumCtx);
+    let shell_cls = wide("SHELLDLL_DefView");
+    let defview = FindWindowExW(hwnd, 0, shell_cls.as_ptr(), null());
+    if defview != 0 {
+        ctx.defview_parent = hwnd;
+    }
+    1
+}
+
+/// 经典 WorkerW 算法：
+/// 1. 给 Progman 发 0x052C 触发桌面生成 WorkerW；
+/// 2. 找到含 SHELLDLL_DefView 的顶层窗口；
+/// 3. 取它之后的顶层 WorkerW 兄弟窗口（图标在 DefView 里，壁纸挂它下面）。
+pub fn find_workerw() -> Hwnd {
+    unsafe {
+        let progman_cls = wide("Progman");
+        let progman = FindWindowW(progman_cls.as_ptr(), null());
+        if progman != 0 {
+            let mut result: usize = 0;
+            SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut result);
+            SendMessageTimeoutW(progman, 0x052C, 0x0D, 0, SMTO_ABORTIFHUNG, 1000, &mut result);
+        }
+
+        let mut ctx = EnumCtx {
+            defview_parent: 0,
+        };
+        EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as isize);
+
+        if ctx.defview_parent != 0 {
+            let worker_cls = wide("WorkerW");
+            let worker = FindWindowExW(0, ctx.defview_parent, worker_cls.as_ptr(), null());
+            if worker != 0 {
+                return worker;
+            }
+            // 降级：直接挂到含图标的窗口（用 HWND_BOTTOM 保证图标在上层）。
+            return ctx.defview_parent;
+        }
+
+        if progman != 0 {
+            return progman;
+        }
+
+        0
+    }
+}
+
+pub fn is_window(hwnd: Hwnd) -> i32 {
+    unsafe { IsWindow(hwnd) }
+}
+
+pub fn current_parent(hwnd: Hwnd) -> Hwnd {
+    unsafe { GetParent(hwnd) }
+}
+
+/// 把窗口改造成"桌面壁纸层"：无边框、子窗口、点击穿透、不激活、不进 Alt+Tab。
+pub fn attach(hwnd: Hwnd, parent: Hwnd, rect: Rect) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let style = (GetWindowLongPtrW(hwnd, GWL_STYLE) & 0xFFFF_FFFF) as u32;
+        let style = style
+            & !(WS_POPUP
+                | WS_CAPTION
+                | WS_THICKFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_BORDER
+                | WS_DLGFRAME);
+        let style = style | WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+
+        let ex = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFF_FFFF) as u32;
+        let ex = ex & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME);
+        // 刻意不加 WS_EX_LAYERED：分层窗口与 WebView2 子窗口合成容易黑屏，
+        // 点击穿透由 WS_EX_TRANSPARENT 单独保证即可。
+        let ex = ex | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+
+        if parent != 0 {
+            SetParent(hwnd, parent);
+        }
+
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            rect.x,
+            rect.y,
+            rect.w.max(1),
+            rect.h.max(1),
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        ShowWindow(hwnd, SW_SHOW);
+    }
+}
+
+pub fn show(hwnd: Hwnd, visible: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+    }
+}

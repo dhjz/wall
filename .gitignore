@@ -1,0 +1,18 @@
+# ---- Rust 构建产物 ----
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# ---- 打包 / 运行时产物 ----
+/dist/
+*.zip
+wall.log
+*.WebView2/
+
+# ---- 编辑器 ----
+.vscode/
+.idea/
+*.swp

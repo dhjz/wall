@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>wall · 设置</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        <span class="name">wall</span>
+        <span class="tag">动态桌面壁纸</span>
+      </div>
+      <div class="meta"><span id="version">-</span></div>
+    </header>
+
+    <main>
+      <section class="panel">
+        <div class="section-head">
+          <h2>壁纸库</h2>
+          <div class="actions">
+            <button id="btn-folder" class="ghost">打开目录</button>
+            <button id="btn-reload" class="ghost">重新加载</button>
+          </div>
+        </div>
+        <div id="grid" class="grid"></div>
+        <p class="hint">
+          壁纸包目录：<code id="root">-</code>
+        </p>
+        <p class="hint dim">
+          每个壁纸是一个文件夹（含 <code>index.html</code>），放进上面的目录后点"重新加载"。
+        </p>
+      </section>
+
+      <aside class="side">
+        <h2>行为</h2>
+
+        <label class="row">
+          <span>静音<small>穿透窗口收不到点击，建议保持静音</small></span>
+          <input type="checkbox" id="sw-mute" class="switch" />
+        </label>
+
+        <label class="row">
+          <span>暂停壁纸<small>隐藏桌面窗口，省电</small></span>
+          <input type="checkbox" id="sw-pause" class="switch" />
+        </label>
+
+        <label class="row">
+          <span>开机自启<small>只写当前用户注册表，免管理员</small></span>
+          <input type="checkbox" id="sw-autostart" class="switch" />
+        </label>
+
+        <div class="row">
+          <span>隐藏设置窗口<small>退出请用托盘菜单</small></span>
+          <button id="btn-close" class="ghost">隐藏</button>
+        </div>
+
+        <p class="foot">Rust + wry + WebView2</p>
+      </aside>
+    </main>
+
+    <div id="toast" class="toast"></div>
+    <script src="./app.js"></script>
+  </body>
+</html>
