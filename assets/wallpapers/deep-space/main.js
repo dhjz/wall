@@ -13,9 +13,6 @@
 
   const canvas = document.getElementById('sky');
   const ctx = canvas.getContext('2d', { alpha: false });
-  const clockEl = document.getElementById('clock');
-  const dateEl = document.getElementById('date');
-  const statsEl = document.getElementById('stats');
 
   const TAU = Math.PI * 2;
   const DEG = Math.PI / 180;
@@ -27,7 +24,6 @@
   const SPIN_PERIOD = 540;
   // 0 度赤经朝向屏幕正上方，具体构图靠 RA0 微调。
   const RA0 = -20 * DEG;
-  const WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
   let w = 0;
   let h = 0;
@@ -51,7 +47,6 @@
   let paused = false;
 
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
-  const pad = (n) => (n < 10 ? '0' + n : String(n));
 
   // ---------------------------------------------------------------- 天文坐标
 
@@ -691,44 +686,6 @@
       start();
     }
   });
-
-  // ---------------------------------------------------------------- HUD
-
-  function tickClock() {
-    const d = new Date();
-    if (clockEl) clockEl.textContent = pad(d.getHours()) + ':' + pad(d.getMinutes());
-    if (dateEl) {
-      dateEl.textContent =
-        d.getFullYear() +
-        '.' +
-        pad(d.getMonth() + 1) +
-        '.' +
-        pad(d.getDate()) +
-        '  ' +
-        WEEK[d.getDay()];
-    }
-  }
-
-  // Rust 主进程每 5s 推一次：{ cpu: 2.4, mem: 428 }
-  let statsAt = 0;
-  window.__wallStats = function (s) {
-    if (!s || !statsEl) return;
-    const cpu = Number(s.cpu);
-    const mem = Number(s.mem);
-    if (!isFinite(cpu) || !isFinite(mem)) return;
-    statsEl.textContent =
-      'CPU ' + Math.max(0, cpu).toFixed(1) + '%  ·  ' + Math.max(0, Math.round(mem)) + ' MB';
-    statsEl.classList.add('live');
-    statsAt = performance.now();
-  };
-
-  // 20s 没收到推送（例如直接用浏览器预览）就把这行收起来。
-  setInterval(() => {
-    if (statsAt && performance.now() - statsAt > 20000) statsEl.classList.remove('live');
-  }, 5000);
-
-  tickClock();
-  setInterval(tickClock, 5000);
 
   resize();
   start();

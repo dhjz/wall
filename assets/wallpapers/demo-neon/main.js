@@ -1,13 +1,7 @@
-// demo-neon：canvas 极光 + 星点 + 时钟 / 日期 / 进程占用。零依赖、可离线、GPU 压力可控。
+// demo-neon：canvas 极光 + 星点。时钟 / 日期 / 占用由外壳注入的 HUD 负责。
 (() => {
   const canvas = document.getElementById('bg');
   const ctx = canvas.getContext('2d', { alpha: false });
-  const clockEl = document.getElementById('clock');
-  const dateEl = document.getElementById('date');
-  const statsEl = document.getElementById('stats');
-
-  const WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  const pad = (n) => (n < 10 ? '0' + n : String(n));
 
   let w = 0;
   let h = 0;
@@ -119,41 +113,8 @@
     }
   }
 
-  function tickClock() {
-    const d = new Date();
-    clockEl.textContent = pad(d.getHours()) + ':' + pad(d.getMinutes());
-    dateEl.textContent =
-      d.getFullYear() +
-      '.' +
-      pad(d.getMonth() + 1) +
-      '.' +
-      pad(d.getDate()) +
-      '  ' +
-      WEEK[d.getDay()];
-  }
-
-  // Rust 主进程每 5s 推一次：{ cpu: 2.4, mem: 428 }
-  let statsAt = 0;
-  window.__wallStats = function (s) {
-    if (!s || !statsEl) return;
-    const cpu = Number(s.cpu);
-    const mem = Number(s.mem);
-    if (!isFinite(cpu) || !isFinite(mem)) return;
-    statsEl.textContent =
-      'CPU ' + Math.max(0, cpu).toFixed(1) + '%  ·  ' + Math.max(0, Math.round(mem)) + ' MB';
-    statsEl.classList.add('live');
-    statsAt = performance.now();
-  };
-
-  // 20s 没收到推送（例如直接用浏览器预览）就把这行收起来。
-  setInterval(() => {
-    if (statsAt && performance.now() - statsAt > 20000) statsEl.classList.remove('live');
-  }, 5000);
-
   window.addEventListener('resize', resize);
   resize();
-  tickClock();
-  setInterval(tickClock, 1000);
   requestAnimationFrame(draw);
 
   const mode = (m) => {

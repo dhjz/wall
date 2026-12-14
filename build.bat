@@ -73,8 +73,25 @@ if not exist "%~dp0target\release\wall.exe" (
     goto fail
 )
 
+rem Stop the project's running wall first: it locks dist\wall\wall.exe and
+rem WebView2Loader.dll, which makes rmdir/copy fail halfway. Only kill wall.exe
+rem whose path is inside this repository.
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$root = '%~dp0'; Get-Process wall -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Write-Host ('  stop wall.exe PID ' + $_.Id); & taskkill /PID $_.Id /T /F | Out-Null }; Start-Sleep -Milliseconds 500"
+
 echo [2/3] staging dist\wall
+rem Keep the user's config: repackaging must not reset the selected wallpaper.
+set "CFG_BAK=%TEMP%\wall-config-%RANDOM%%RANDOM%.json"
+if exist "%STAGE%\config.json" copy /y "%STAGE%\config.json" "%CFG_BAK%" >nul
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
+if exist "%STAGE%" (
+    timeout /t 1 /nobreak >nul
+    rmdir /s /q "%STAGE%" 2>nul
+)
+if exist "%STAGE%" (
+    echo [ERROR] failed to remove %STAGE%; wall.exe or WebView2 may still be running.
+    goto fail
+)
 mkdir "%STAGE%\assets" >nul 2>nul
 
 copy /y "%~dp0target\release\wall.exe" "%STAGE%\wall.exe" >nul
@@ -105,7 +122,12 @@ if errorlevel 1 (
     goto fail
 )
 copy /y "%~dp0README.md" "%STAGE%\README.md" >nul
-if not exist "%STAGE%\config.json" copy /y "%~dp0config.default.json" "%STAGE%\config.json" >nul
+if exist "%CFG_BAK%" (
+    copy /y "%CFG_BAK%" "%STAGE%\config.json" >nul
+    del /f /q "%CFG_BAK%" >nul
+) else (
+    copy /y "%~dp0config.default.json" "%STAGE%\config.json" >nul
+)
 
 echo [3/3] compressing wall-portable.zip
 if exist "%ZIP%" del /f /q "%ZIP%"

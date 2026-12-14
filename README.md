@@ -102,8 +102,9 @@ assets\wallpapers\my-sky\
 - **不要**用 `prefers-reduced-motion` 关动画：系统开了「减少动画」时页面会命中它，壁纸直接静止（详见第 5 节）。
 - 多显示器：每个屏幕一个窗口，各自按 `innerWidth/innerHeight` 布局；按物理像素铺满由程序负责，你只管画。
 - 省资源三件套：`dpr` 上限 1.5、30fps 上限、把渐变/大贴图缓存起来别每帧新建（参考 `deep-space` 的做法）。
-- 想在壁纸里显示本程序占用（CPU/内存），定义 `window.__wallStats = (s) => …` 即可，Rust 每 5 秒推 `{cpu, mem}`；
-  现成的时钟 + 占用 HUD 直接照抄 `deep-space` 和 `demo-neon` 的 `.hud`。
+- 时钟 / 日期 / 本程序 CPU/内存是外壳统一注入的 HUD，壁纸页面**不用自带** DOM 和 CSS，加载后默认出现在右下角；
+  要改位置或配色就调 `showTime({ position: 'top-left', theme: 'light' })`，不要就在页面脚本里写 `window.__WALL_HUD = false`。
+  选项、`theme` 黑白含义和 `stats` 开关见第 5 节「壁纸包规范」。
 
 视频壁纸就一行：
 
@@ -165,7 +166,7 @@ build.bat nopause          # 同上，不暂停（脚本/CI）
 build.bat ziponly          # 跳过编译，只重新打包
 ```
 
-`build.bat` 会自动定位 `M:\rust` 的 `CARGO_HOME/RUSTUP_HOME` 和 MinGW 链接器，产出 `dist\wall-portable.zip`。
+`build.bat` 会自动定位 `M:\rust` 的 `CARGO_HOME/RUSTUP_HOME` 和 MinGW 链接器，产出 `dist\wall-portable.zip`。如果 `dist\wall\wall.exe` 正在运行，脚本会先结束本项目下的 `wall.exe` 进程再打包；`dist\wall\config.json` 会先备份再恢复，不会重置壁纸选择。
 
 产物结构（zip 解压即用）：
 
@@ -212,14 +213,19 @@ assets\wallpapers\my-wallpaper\
 - 窗口是点击穿透的，页面里**永远收不到鼠标/键盘事件**，不要做交互式 UI。
 - 有声音的视频/音频默认会被静音（穿透窗口拿不到 autoplay 需要的用户手势）；需要出声就在设置里关掉静音。
 - 壁纸本来就该一直动，**不要**用 `prefers-reduced-motion` 关掉动画：系统开了「减少动画」时 Chromium 会命中这个媒体查询，壁纸会彻底静止（本机踩过）。需要省电就降帧率或降分辨率。
-- 想在壁纸上显示本程序占用：定义 `window.__wallStats = (s) => …`，Rust 每 5s 推一次 `{cpu, mem}`（单位 % 和 MB）；20s 收不到就自己收起来。`deep-space` 和 `demo-neon` 里的 HUD 可以直接照抄。
+- 时钟 / 日期 / 占用由外壳注入：默认右下角、深色主题（白字），页面无需任何代码。可用
+  `showTime({ position, theme, stats, margin, enabled })` 调整（位置四角，`theme: 'dark'|'light'`，
+  `dark/black` = 白字、`light/white` = 黑字），或 `window.__WALL_HUD = false` 整块关掉。占用数据仍是
+  `window.__wallStats({cpu, mem})`，HUD 会自动链式接住页面已有的回调；20s 收不到推送自动隐藏占用行。
+- 直接在浏览器里双击 `index.html` 预览时没有这层注入，也就没有 `showTime`；要在浏览器里看 HUD，
+  手动把仓库里的 `src/inject/time.js` 用 `<script>` 引入即可。
 
 内置壁纸：
 
 | id | 名称 | 特点 |
 | --- | --- | --- |
-| `demo-neon` | 霓虹极光 | 最简 canvas 示例：极光色块 + 星点 + 时钟/日期/进程占用（HUD 与 `deep-space` 一致） |
-| `deep-space` | 南极星空 | 以南天极为圆心的极地视角：南十字、大小麦哲伦云、煤袋星云 + 银河 + 偶发流星；整片天空缓慢自转；右下角时钟与进程占用 |
+| `demo-neon` | 霓虹极光 | 最简 canvas 示例：极光色块 + 星点（时钟/占用由外壳 HUD 注入） |
+| `deep-space` | 南极星空 | 以南天极为圆心的极地视角：南十字、大小麦哲伦云、煤袋星云 + 银河 + 偶发流星；整片天空缓慢自转；右下角时钟与进程占用由外壳 HUD 注入 |
 
 `deep-space` 的天空是**一次性离屏烘焙**成一张圆形贴图（角色见 `main.js` 顶部注释）：
 银河/暗尘/星尘/大小麦哲伦云全部画进贴图，逐帧只做「绕南天极旋转贴图 + 几十颗亮星闪烁」，
@@ -397,12 +403,15 @@ $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process
 - 处理：读取时 `trim_start_matches('\u{feff}')`，`meta.json` 同样要剥。
 - 写配置测试时用 `[IO.File]::WriteAllText($p, $json, (New-Object Text.UTF8Encoding($false)))`。
 
-**D. `build.bat` 会把 `dist\wall\config.json` 覆盖回默认**
-- 测试顺序永远是"先构建 → 再写 config → 再启动"，否则你看到的还是上一个壁纸。
+**D. 构建时会保留 `dist\wall\config.json`**
+- `build.bat` / `build.ps1` 会先备份再恢复，不会把用户选的壁纸重置回默认；想恢复默认就删掉它再构建。
+- 测试顺序仍然是"先构建 → 再写 config → 再启动"，否则你看到的还是上一个壁纸。
 
 **E. 用 `evaluate_script` 查 DOM 时要等页面加载完**
 - 刚创建 WebView 就查询，会拿到"CSS 没生效 / 时钟还是 `--:--` / `styleSheets.length = 0`"的假象
   （页面还在解析）。隔 10s 再查，或直接看 `window.__frames` 是否在涨。
+- HUD 在外壳注入的 Shadow DOM 里（`#wall-hud`），`document.querySelector('.clock')` 找不到；
+  要查用 `document.getElementById('wall-hud').shadowRoot.querySelector('.clock')`。
 
 **F. 用 `PrintWindow` 抓不到 HUD**
 - 对 `Chrome_RenderWidgetHostHWND` 调 `PrintWindow`，只能拿到 canvas 图层，
@@ -437,7 +446,7 @@ $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process
 - 壁纸进程和所有 WebView 都归 `wall.exe`，任务管理器里会看到 `msedgewebview2.exe` 子进程，属正常。
 - GNU 编译产物依赖同目录的 `WebView2Loader.dll`（`build.bat` 自动带上）；MSVC 编译产物不需要。
 - 壁纸页里的 `CPU x.x% · NNN MB` 由 Rust 端每 5 秒采样一次，统计范围是本进程 + 全部 WebView2 子进程（口径和优化过程见第 8 节）。
-- HUD 属于壁纸页面本身，切到别的壁纸就不会显示这个读数。
+- HUD 由外壳统一注入，默认每张壁纸都有（`pond` 自带时区时钟，显式关掉了）；切壁纸后占用读数会在下一次 5s 推送时接上。
 
 ## 11. 故障排查
 

@@ -23,11 +23,22 @@ use crate::UserEvent;
 /// `CalculateNativeWinOcclusion` 是关键：壁纸窗口长年待在 WorkerW 里、被各种窗口盖住，
 /// Windows 的遮挡检测会让 Chromium 停止出帧，`requestAnimationFrame` 一次都不回调
 /// （页面自身的 `document.hidden` 仍然是 false），表现就是"壁纸是张静止图片"。
-pub(crate) const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+///
+/// `BackForwardCache` 也关掉：正常切换壁纸走的是重建 WebView（见
+/// `App::switch_wallpaper`），但保留这项可以防止以后有人再加 `load_url` 时，
+/// 旧页面整份留在 BFCache 里不释放。
+pub(crate) const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,BackForwardCache \
      --autoplay-policy=no-user-gesture-required \
      --disable-backgrounding-occluded-windows \
      --disable-renderer-backgrounding \
      --disable-background-timer-throttling";
+
+/// 通用 HUD（时钟 / 日期 / CPU 内存），注入每个壁纸页面。
+///
+/// 编进 exe，不依赖 `assets/`：壁纸包不用自带 HUD，也不用为了换位置/配色
+/// 复制一份样式。页面加载后自动显示，可用 `window.showTime(...)` 调整，
+/// 或 `window.__WALL_HUD = false` 关掉（见文件顶部注释）。
+const HUD_SCRIPT: &str = include_str!("inject/time.js");
 
 pub struct WallpaperWindow {
     /// 必须持有：Window 被 drop 时窗口就没了。
@@ -77,6 +88,7 @@ impl WallpaperWindow {
             // 也没用）。这里关掉遮挡检测与后台节流，动画才会一直跑。
             .with_additional_browser_args(BROWSER_ARGS)
             .with_initialization_script(mute_script(cfg.muted))
+            .with_initialization_script(HUD_SCRIPT)
             .with_background_color((0, 0, 0, 255))
             .build(&window)
             .context("创建 WebView 失败")?;
@@ -95,12 +107,6 @@ impl WallpaperWindow {
             hwnd,
             rect,
         })
-    }
-
-    pub fn load(&self, cfg: &Config) {
-        if let Err(e) = self.webview.load_url(&wallpaper_url(cfg)) {
-            log::warn!("加载壁纸失败: {e}");
-        }
     }
 
     /// 守护：父窗口变了（explorer 重启后 WorkerW 重建）就重新挂载。

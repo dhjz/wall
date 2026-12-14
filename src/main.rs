@@ -29,7 +29,6 @@ use serde::Deserialize;
 use serde_json::json;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
-use tray_icon::menu::MenuEvent;
 use tray_icon::TrayIconEvent;
 
 use crate::config::Config;
@@ -40,6 +39,12 @@ use crate::wallpaper::WallpaperWindow;
 pub enum UserEvent {
     /// 设置页通过 window.ipc.postMessage 发来的 JSON 字符串。
     Ipc(String),
+    /// 托盘菜单项 id。
+    ///
+    /// muda/tray-icon 的菜单事件只是塞进自己的全局 channel，不会唤醒 tao 的
+    /// `WaitUntil` 等待；不转发成 UserEvent 的话，点完菜单最多要等下一次 5s
+    /// 巡检才会被处理。
+    Menu(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,14 +74,23 @@ fn main() {
     let cfg = Config::load_or_init();
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    // tray-icon 官方也要求这样做：把菜单事件转发进事件循环，否则事件循环
+    // 还停在 GetMessage/5s 定时器上，菜单点了没反应。
+    let menu_proxy = proxy.clone();
+    tray_icon::menu::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+        let _ = menu_proxy.send_event(UserEvent::Menu(event.id().0.clone()));
+    })));
+
     let mut app = App::new(cfg, proxy);
 
     event_loop.run(move |event, target, control_flow| {
         match event {
             Event::NewEvents(StartCause::Init) => app.boot(target),
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.tick(target),
-            Event::NewEvents(_) => app.pump(target, control_flow),
+            Event::NewEvents(_) => app.pump(),
             Event::UserEvent(UserEvent::Ipc(body)) => app.handle_ipc(body, target),
+            Event::UserEvent(UserEvent::Menu(id)) => app.handle_menu(id, target, control_flow),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 window_id,
@@ -276,47 +290,54 @@ impl App {
         }
     }
 
-    fn pump(
+    fn handle_menu(
         &mut self,
+        id: String,
         target: &EventLoopWindowTarget<UserEvent>,
         control_flow: &mut ControlFlow,
     ) {
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            let id = event.id().0.clone();
-            log::debug!("托盘菜单: {id}");
-            match id.as_str() {
-                tray::ID_OPEN => self.open_settings(target),
-                tray::ID_RELOAD => self.rebuild(target),
-                tray::ID_PAUSE => {
-                    self.cfg.pause = !self.cfg.pause;
-                    self.apply_pause();
-                    self.persist();
-                }
-                tray::ID_MUTE => {
-                    self.cfg.muted = !self.cfg.muted;
-                    self.apply_mute();
-                    self.persist();
-                }
-                tray::ID_AUTOSTART => {
-                    let want = !self.cfg.autostart;
-                    match autostart::set(want) {
-                        Ok(()) => self.cfg.autostart = want,
-                        Err(e) => log::error!("切换开机自启失败: {e:#}"),
-                    }
-                    self.persist();
-                }
-                tray::ID_FOLDER => self.open_wallpapers_dir(),
-                tray::ID_QUIT => {
-                    log::info!("托盘退出");
-                    *control_flow = ControlFlow::Exit;
-                    return;
-                }
-                _ => {}
-            }
-            self.sync_tray();
-            self.push_state();
+        log::debug!("托盘菜单: {id}");
+
+        if let Some(wallpaper) = id.strip_prefix(tray::ID_WALLPAPER_PREFIX) {
+            self.switch_wallpaper(target, wallpaper.to_string());
+            return;
         }
 
+        match id.as_str() {
+            tray::ID_OPEN => self.open_settings(target),
+            tray::ID_RELOAD => self.rebuild(target),
+            tray::ID_PAUSE => {
+                self.cfg.pause = !self.cfg.pause;
+                self.apply_pause();
+                self.persist();
+            }
+            tray::ID_MUTE => {
+                self.cfg.muted = !self.cfg.muted;
+                self.apply_mute();
+                self.persist();
+            }
+            tray::ID_AUTOSTART => {
+                let want = !self.cfg.autostart;
+                match autostart::set(want) {
+                    Ok(()) => self.cfg.autostart = want,
+                    Err(e) => log::error!("切换开机自启失败: {e:#}"),
+                }
+                self.persist();
+            }
+            tray::ID_FOLDER => self.open_wallpapers_dir(),
+            tray::ID_QUIT => {
+                log::info!("托盘退出");
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
+            _ => return,
+        }
+        self.sync_tray();
+        self.push_state();
+    }
+
+    fn pump(&mut self) {
+        // 菜单事件已经走 UserEvent 转发；托盘图标点击目前没有用途，排空避免堆积。
         while TrayIconEvent::receiver().try_recv().is_ok() {}
     }
 
@@ -335,10 +356,7 @@ impl App {
 
             "set" => {
                 let want = id.unwrap_or_default();
-                if config::find_wallpaper(&want).is_some() {
-                    self.cfg.wallpaper = want;
-                    self.reload_all();
-                    self.persist();
+                if self.switch_wallpaper(target, want.clone()) {
                     json!({ "ok": true, "state": self.state_json() })
                 } else {
                     json!({ "ok": false, "error": format!("壁纸包不存在: {want}") })
@@ -376,6 +394,7 @@ impl App {
 
             "reload" => {
                 self.rebuild(target);
+                self.sync_tray();
                 json!({ "ok": true, "state": self.state_json() })
             }
 
@@ -404,8 +423,15 @@ impl App {
 
     fn open_settings(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         if self.settings.is_none() {
+            let started = Instant::now();
             match settings_window::create(target, self.proxy.clone()) {
-                Ok(s) => self.settings = Some(s),
+                Ok(s) => {
+                    log::info!(
+                        "设置窗口首次创建耗时 {} ms",
+                        started.elapsed().as_millis()
+                    );
+                    self.settings = Some(s);
+                }
                 Err(e) => {
                     log::error!("设置窗口创建失败: {e:#}");
                     return;
@@ -445,12 +471,34 @@ impl App {
         }
     }
 
-    fn reload_all(&mut self) {
-        for w in &self.wallpapers {
-            w.load(&self.cfg);
+    /// 切换壁纸。
+    ///
+    /// 这里刻意重建壁纸窗口，而不是对同一个 WebView 调 `load_url`。
+    /// 同一个 renderer 里导航后，旧页面可能整份留在 BFCache，V8 堆和 GPU
+    /// 图块也会维持高水位，所以“池塘 → 极光”这种切换会让内存停在池塘的
+    /// 峰值附近；把旧 WebView 直接 drop（内部 `controller.Close()`）才能让
+    /// 旧 renderer 进程退出，回到接近直接启动极光的占用。
+    fn switch_wallpaper(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        want: String,
+    ) -> bool {
+        if config::find_wallpaper(&want).is_none() {
+            log::warn!("壁纸包不存在: {want}");
+            return false;
         }
-        // 页面刚重载，直接把上一次的采样推过去，HUD 不用空等 5s。
+        if self.cfg.wallpaper == want && !self.wallpapers.is_empty() {
+            return true;
+        }
+        log::info!("切换壁纸: {} -> {want}", self.cfg.wallpaper);
+        self.cfg.wallpaper = want;
+        self.rebuild(target);
+        self.persist();
+        self.sync_tray();
+        self.push_state();
+        // 新页面刚创建，先把上一次采样推过去，HUD 不用空等 5s。
         self.push_stats();
+        true
     }
 
     fn persist(&self) {
