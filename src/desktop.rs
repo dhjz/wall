@@ -88,6 +88,7 @@ extern "system" {
     ) -> isize;
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     fn SetProcessDPIAware() -> i32;
+    fn Sleep(dwMilliseconds: u32);
 }
 
 #[link(name = "kernel32")]
@@ -139,39 +140,65 @@ unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
     1
 }
 
+/// 返回 (含 SHELLDLL_DefView 的顶层窗口, 它后面的 WorkerW)。
+/// 第二个值非 0 才说明找到了真正的壁纸层；找不到 WorkerW 时只有图标层。
+unsafe fn find_workerw_pair() -> (Hwnd, Hwnd) {
+    let mut ctx = EnumCtx {
+        defview_parent: 0,
+    };
+    EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as isize);
+
+    let worker = if ctx.defview_parent != 0 {
+        let worker_cls = wide("WorkerW");
+        // 图标层本身也可能是一个 WorkerW（含 SHELLDLL_DefView），所以必须取它
+        // 后面的下一个顶层 WorkerW，而不是第一个。
+        FindWindowExW(0, ctx.defview_parent, worker_cls.as_ptr(), null())
+    } else {
+        0
+    };
+    (ctx.defview_parent, worker)
+}
+
 /// 经典 WorkerW 算法：
 /// 1. 给 Progman 发 0x052C 触发桌面生成 WorkerW；
 /// 2. 找到含 SHELLDLL_DefView 的顶层窗口；
 /// 3. 取它之后的顶层 WorkerW 兄弟窗口（图标在 DefView 里，壁纸挂它下面）。
+///
+/// 0x052C 的参数很关键：`wParam = 0xD, lParam = 1` 才会让 Explorer 真正重建
+/// WorkerW；只发 `lParam = 0`（或 0,0）在 Win10 22H2 上会返回成功但什么都不做，
+/// 结果只能降级挂到 Progman——窗口看似“就绪”，实际上被桌面静态壁纸盖住看不见。
 pub fn find_workerw() -> Hwnd {
     unsafe {
+        // 已经存在就直接复用，避免每次 5s 巡检都去戳一次 Explorer。
+        let (defview_parent, existing) = find_workerw_pair();
+        if existing != 0 {
+            return existing;
+        }
+
         let progman_cls = wide("Progman");
         let progman = FindWindowW(progman_cls.as_ptr(), null());
         if progman != 0 {
             let mut result: usize = 0;
-            SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut result);
-            SendMessageTimeoutW(progman, 0x052C, 0x0D, 0, SMTO_ABORTIFHUNG, 1000, &mut result);
-        }
-
-        let mut ctx = EnumCtx {
-            defview_parent: 0,
-        };
-        EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as isize);
-
-        if ctx.defview_parent != 0 {
-            let worker_cls = wide("WorkerW");
-            let worker = FindWindowExW(0, ctx.defview_parent, worker_cls.as_ptr(), null());
-            if worker != 0 {
-                return worker;
+            SendMessageTimeoutW(progman, 0x052C, 0x0D, 1, SMTO_ABORTIFHUNG, 1000, &mut result);
+            // WorkerW 是 Explorer 在处理消息时创建的，一般立刻就好；给异步实现
+            // 留一点余量，短暂轮询几次。
+            for _ in 0..8 {
+                let (_, worker) = find_workerw_pair();
+                if worker != 0 {
+                    return worker;
+                }
+                Sleep(25);
             }
-            // 降级：直接挂到含图标的窗口（用 HWND_BOTTOM 保证图标在上层）。
-            return ctx.defview_parent;
         }
 
+        if defview_parent != 0 {
+            // 降级：直接挂到含图标的窗口（用 HWND_BOTTOM 保证图标在上层）。
+            return defview_parent;
+        }
         if progman != 0 {
+            log::warn!("未创建出真正的 WorkerW，降级挂到 Progman（壁纸可能被遮挡）");
             return progman;
         }
-
         0
     }
 }
