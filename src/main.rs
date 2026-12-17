@@ -244,13 +244,15 @@ impl App {
             return;
         };
         let js = format!(
-            "window.__wallStats&&window.__wallStats({{cpu:{:.1},mem:{}}});",
-            s.cpu_percent, s.mem_mb
+            "window.__wallStats&&window.__wallStats({{cpu:{:.1},mem:{},sysCpu:{:.1},sysMem:{:.0}}});",
+            s.cpu_percent, s.mem_mb, s.sys_cpu_percent, s.sys_mem_percent
         );
         log::debug!(
-            "占用采样: cpu={:.1}% mem={}MB ({} 个壁纸页)",
+            "占用采样: cpu={:.1}% mem={}MB sysCpu={:.1}% sysMem={:.0}% ({} 个壁纸页)",
             s.cpu_percent,
             s.mem_mb,
+            s.sys_cpu_percent,
+            s.sys_mem_percent,
             self.wallpapers.len()
         );
         for w in &self.wallpapers {

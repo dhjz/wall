@@ -1,11 +1,14 @@
-//! 进程占用采样：`wall.exe` 自身 + 它的全部子孙进程（WebView2 的 browser/gpu/renderer）。
+//! 占用采样：`wall.exe` 自身 + 它的全部子孙进程（WebView2 的 browser/gpu/renderer），
+//! 外加整机 CPU / 内存占用百分比。
 //!
 //! 与 `desktop.rs` 一致，这里手写 FFI，不引入 `windows` crate。
 //! 口径：
-//! - CPU：子树 `kernel+user` 时间增量 / 墙钟增量 / 逻辑核心数（任务管理器口径）；
-//! - 内存：子树「私有工作集」（private working set）之和，也就是任务管理器
+//! - 本程序 CPU：子树 `kernel+user` 时间增量 / 墙钟增量 / 逻辑核心数（任务管理器口径）；
+//! - 本程序内存：子树「私有工作集」（private working set）之和，也就是任务管理器
 //!   「内存」那一列。之前用 `WorkingSetSize` 会把 WebView2 运行时共享的 DLL 页
-//!   在每个子进程里各算一遍，总和虚高到 350MB 左右。
+//!   在每个子进程里各算一遍，总和虚高到 350MB 左右；
+//! - 系统 CPU：`GetSystemTimes` 的 (kernel+user-idle) / (kernel+user) 增量，0~100%；
+//! - 系统内存：`GlobalMemoryStatusEx` 的 `dwMemoryLoad`，即物理内存占用百分比。
 
 #![allow(non_snake_case)]
 
@@ -17,6 +20,10 @@ use std::time::Instant;
 pub struct Sample {
     pub cpu_percent: f32,
     pub mem_mb: u64,
+    /// 整机 CPU 占用百分比（0~100，已按全部逻辑核心归一化）。
+    pub sys_cpu_percent: f32,
+    /// 整机物理内存占用百分比（0~100）。
+    pub sys_mem_percent: f32,
 }
 
 #[repr(C)]
@@ -69,6 +76,21 @@ struct ProcessEntry32W {
     szExeFile: [u16; MAX_PATH],
 }
 
+/// MEMORYSTATUSEX（x64 布局：两个 u32 之后是 7 个 u64）。
+#[repr(C)]
+#[derive(Default)]
+struct MemoryStatusEx {
+    dwLength: u32,
+    dwMemoryLoad: u32,
+    ullTotalPhys: u64,
+    ullAvailPhys: u64,
+    ullTotalPageFile: u64,
+    ullAvailPageFile: u64,
+    ullTotalVirtual: u64,
+    ullAvailVirtual: u64,
+    ullAvailExtendedVirtual: u64,
+}
+
 const MAX_PATH: usize = 260;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const INVALID_HANDLE_VALUE: isize = -1;
@@ -89,6 +111,12 @@ extern "system" {
         lpKernelTime: *mut FileTime,
         lpUserTime: *mut FileTime,
     ) -> i32;
+    fn GetSystemTimes(
+        lpIdleTime: *mut FileTime,
+        lpKernelTime: *mut FileTime,
+        lpUserTime: *mut FileTime,
+    ) -> i32;
+    fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
 }
 
 #[link(name = "psapi")]
@@ -100,6 +128,8 @@ extern "system" {
 pub struct Sampler {
     last_at: Instant,
     last_ticks: u64,
+    /// 上一次整机时间（idle, kernel, user），kernel 里已包含 idle。
+    last_sys: (u64, u64, u64),
     cores: f64,
     primed: bool,
     latest: Option<Sample>,
@@ -114,6 +144,7 @@ impl Sampler {
         Self {
             last_at: Instant::now(),
             last_ticks: 0,
+            last_sys: (0, 0, 0),
             cores,
             primed: false,
             latest: None,
@@ -130,6 +161,9 @@ impl Sampler {
         let now = Instant::now();
         let pids = subtree_pids();
         let (ticks, mem) = sum_usage(&pids);
+        let sys = system_times();
+        let prev_sys = self.last_sys;
+        self.last_sys = sys;
 
         let dt = now.duration_since(self.last_at).as_secs_f64();
         let dticks = ticks.saturating_sub(self.last_ticks);
@@ -149,10 +183,49 @@ impl Sampler {
         let sample = Sample {
             cpu_percent: cpu.clamp(0.0, 100.0 * self.cores) as f32,
             mem_mb: (mem as u64) / (1024 * 1024),
+            sys_cpu_percent: system_cpu_percent(prev_sys, sys),
+            sys_mem_percent: system_mem_percent(),
         };
         self.latest = Some(sample);
         self.latest
     }
+}
+
+/// 整机累计时间（idle, kernel, user），失败时返回全 0。
+fn system_times() -> (u64, u64, u64) {
+    let mut idle = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: 三个输出指针都指向本函数栈上的 FileTime。
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return (0, 0, 0);
+    }
+    (idle.ticks(), kernel.ticks(), user.ticks())
+}
+
+fn system_cpu_percent(prev: (u64, u64, u64), cur: (u64, u64, u64)) -> f32 {
+    let idle = cur.0.saturating_sub(prev.0);
+    // kernel 时间包含 idle。
+    let total = cur.1.saturating_sub(prev.1) + cur.2.saturating_sub(prev.2);
+    if total == 0 {
+        return 0.0;
+    }
+    let busy = total.saturating_sub(idle);
+    (busy as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32
+}
+
+fn system_mem_percent() -> f32 {
+    let mut status = MemoryStatusEx {
+        dwLength: std::mem::size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength 已按结构体实际大小填好。
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return 0.0;
+    }
+    status.dwMemoryLoad.min(100) as f32
 }
 
 /// 当前进程的整棵子树（含自身）。

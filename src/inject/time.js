@@ -1,4 +1,4 @@
-// 通用壁纸 HUD：时钟 + 日期 + 本程序 CPU/内存。
+// 通用壁纸 HUD：时钟 + 日期 + 本程序 CPU/内存 + 系统整体 CPU/内存百分比。
 //
 // 由 src/wallpaper.rs 通过 with_initialization_script 注入每个壁纸页面，
 // 所以壁纸包不需要自带 DOM/CSS，也不用把同一段 HUD 复制来复制去。
@@ -11,7 +11,7 @@
 // 页面加载完成后默认自动显示；不想用就在自己的脚本里写：
 //   window.__WALL_HUD = false;
 //
-// 占用数据来自外壳每 5s 推一次的 window.__wallStats({ cpu, mem })。
+// 占用数据来自外壳每 5s 推一次的 window.__wallStats({ cpu, mem, sysCpu, sysMem })。
 // 这里会把它包一层：页面自己定义的 __wallStats 仍会先收到数据。
 //
 // 注意：本文件是 Rust 初始化脚本注入的，直接双击 index.html 在浏览器里
@@ -43,6 +43,8 @@
   let clockEl = null;
   let dateEl = null;
   let statsEl = null;
+  let statsSelfEl = null;
+  let statsSysEl = null;
   let clockTimer = 0;
   let statsTimer = 0;
   let statsAt = 0;
@@ -111,6 +113,7 @@
             transition: opacity 0.6s ease;
           }
           .stats.live { opacity: 1; }
+          .stats-row + .stats-row { margin-top: 0.28em; }
           :host([data-theme="dark"]) .clock {
             color: rgba(233, 241, 255, 0.9);
             text-shadow: 0 2px 28px rgba(0, 0, 0, 0.85), 0 0 3px rgba(0, 0, 0, 0.55);
@@ -141,7 +144,10 @@
         <div class="hud">
           <div class="clock">--:--</div>
           <div class="date">----.--.--</div>
-          <div class="stats">CPU -- · -- MB</div>
+          <div class="stats">
+            <div class="stats-row stats-self">CPU -- · -- MB</div>
+            <div class="stats-row stats-sys">系统 CPU -- · 内存 --</div>
+          </div>
         </div>
       `;
 
@@ -149,6 +155,8 @@
       clockEl = root.querySelector('.clock');
       dateEl = root.querySelector('.date');
       statsEl = root.querySelector('.stats');
+      statsSelfEl = root.querySelector('.stats-self');
+      statsSysEl = root.querySelector('.stats-sys');
     }
     if (!host.isConnected) {
       (document.body || document.documentElement).appendChild(host);
@@ -198,13 +206,33 @@
     if (!clockTimer) scheduleClock();
   }
 
+  // 空闲时只有零点几，整数会一直显示 0%——低于 10% 保留一位小数。
+  function fmtPercent(n) {
+    const v = Math.max(0, Math.min(100, n));
+    return (v < 10 ? v.toFixed(1) : v.toFixed(0)) + '%';
+  }
+
   function applyStats(sample) {
     if (!sample || !statsEl || !opts.stats) return;
     const cpu = Number(sample.cpu);
     const mem = Number(sample.mem);
     if (!isFinite(cpu) || !isFinite(mem)) return;
-    statsEl.textContent =
-      'CPU ' + Math.max(0, cpu).toFixed(1) + '% · ' + Math.max(0, Math.round(mem)) + ' MB';
+    if (statsSelfEl) {
+      statsSelfEl.textContent =
+        'CPU ' + Math.max(0, cpu).toFixed(1) + '% · ' + Math.max(0, Math.round(mem)) + ' MB';
+    }
+    const sysCpu = Number(sample.sysCpu);
+    const sysMem = Number(sample.sysMem);
+    if (statsSysEl) {
+      // 旧版外壳不带这两个字段时整行收起来，不显示占位符。
+      if (isFinite(sysCpu) && isFinite(sysMem)) {
+        statsSysEl.textContent =
+          '系统 CPU ' + fmtPercent(sysCpu) + ' · 内存 ' + fmtPercent(sysMem);
+        statsSysEl.style.display = '';
+      } else {
+        statsSysEl.style.display = 'none';
+      }
+    }
     statsEl.classList.add('live');
     statsAt = performance.now();
   }

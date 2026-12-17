@@ -216,7 +216,8 @@ assets\wallpapers\my-wallpaper\
 - 时钟 / 日期 / 占用由外壳注入：默认右下角、深色主题（白字），页面无需任何代码。可用
   `showTime({ position, theme, stats, margin, enabled })` 调整（位置四角，`theme: 'dark'|'light'`，
   `dark/black` = 白字、`light/white` = 黑字），或 `window.__WALL_HUD = false` 整块关掉。占用数据仍是
-  `window.__wallStats({cpu, mem})`，HUD 会自动链式接住页面已有的回调；20s 收不到推送自动隐藏占用行。
+  `window.__wallStats({cpu, mem, sysCpu, sysMem})`（`cpu/mem` 为本程序占用，`sysCpu/sysMem` 为整机百分比），
+  HUD 会自动链式接住页面已有的回调；20s 收不到推送自动隐藏占用行。
 - 直接在浏览器里双击 `index.html` 预览时没有这层注入，也就没有 `showTime`；要在浏览器里看 HUD，
   手动把仓库里的 `src/inject/time.js` 用 `<script>` 引入即可。
 
@@ -452,7 +453,7 @@ $perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process
 - 未做代码签名，首次运行会有 SmartScreen 提示（"更多信息 → 仍要运行"）。
 - 壁纸进程和所有 WebView 都归 `wall.exe`，任务管理器里会看到 `msedgewebview2.exe` 子进程，属正常。
 - GNU 编译产物依赖同目录的 `WebView2Loader.dll`（`build.bat` 自动带上）；MSVC 编译产物不需要。
-- 壁纸页里的 `CPU x.x% · NNN MB` 由 Rust 端每 5 秒采样一次，统计范围是本进程 + 全部 WebView2 子进程（口径和优化过程见第 8 节）。
+- 壁纸页里的 `CPU x.x% · NNN MB` 由 Rust 端每 5 秒采样一次，统计范围是本进程 + 全部 WebView2 子进程（口径和优化过程见第 8 节）；下一行 `系统 CPU x.x% · 内存 xx%` 是整机占用百分比。
 - HUD 由外壳统一注入，默认每张壁纸都有（`pond` 自带时区时钟，显式关掉了）；切壁纸后占用读数会在下一次 5s 推送时接上。
 
 ## 11. 故障排查
