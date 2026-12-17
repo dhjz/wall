@@ -47,6 +47,8 @@ pub struct WallpaperWindow {
     pub webview: wry::WebView,
     pub hwnd: isize,
     rect: Rect,
+    /// 显示器设备名（如 `\\.\DISPLAY1`），用于全屏检测按屏匹配。
+    monitor_name: String,
 }
 
 impl WallpaperWindow {
@@ -64,6 +66,7 @@ impl WallpaperWindow {
             w: size.width as i32,
             h: size.height as i32,
         };
+        let monitor_name = monitor.name().unwrap_or_default();
 
         let window = WindowBuilder::new()
             .with_title("wall")
@@ -106,6 +109,7 @@ impl WallpaperWindow {
             webview,
             hwnd,
             rect,
+            monitor_name,
         })
     }
 
@@ -120,8 +124,18 @@ impl WallpaperWindow {
         }
     }
 
-    pub fn set_visible(&self, visible: bool) {
+    /// 当前壁纸窗口是否就在这块显示器上（按设备名匹配，分辨率变化也不怕）。
+    pub fn covers_monitor(&self, name: &str) -> bool {
+        !self.monitor_name.is_empty() && self.monitor_name.eq_ignore_ascii_case(name)
+    }
+
+    /// 暂停/恢复：隐藏顶层窗口并告诉 WebView2 不可见，停止渲染但保留进程与内存。
+    pub fn set_paused(&self, paused: bool) {
+        let visible = !paused;
         desktop::show(self.hwnd, visible);
+        if let Err(e) = self.webview.set_visible(visible) {
+            log::debug!("设置 WebView 可见性失败: {e}");
+        }
     }
 }
 

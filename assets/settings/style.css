@@ -281,6 +281,29 @@ code {
   border-color: #394153;
 }
 
+.select {
+  appearance: none;
+  flex: 0 0 auto;
+  border: 1px solid var(--line);
+  background: #1a1d25;
+  color: var(--text);
+  border-radius: 9px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  outline: none;
+}
+
+.select:hover {
+  background: #21252f;
+  border-color: #394153;
+}
+
+.select option:disabled {
+  color: #5c6478;
+}
+
 .switch {
   appearance: none;
   flex: 0 0 auto;

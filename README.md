@@ -190,7 +190,8 @@ wall-portable.zip
 1. 运行 `wall.exe`，桌面立刻换成示例壁纸（`demo-neon`）。
 2. 托盘图标右键 → **打开设置…**
 3. 设置页里点任意壁纸卡片即时生效，写入 `config.json`。
-4. 退出只能在托盘菜单里点 **退出 wall**；设置窗口点 × 只是隐藏。
+4. 设置页右侧可调显示范围（全部 / 仅主屏 / 仅副屏）和“全屏时暂停”；显示范围变化会立即重建壁纸窗口。
+5. 退出只能在托盘菜单里点 **退出 wall**；设置窗口点 × 只是隐藏。
 
 ## 5. 壁纸包规范
 
@@ -273,6 +274,8 @@ assets\wallpapers\my-wallpaper\
 | `muted` | bool | 是否强制静音所有 `<video>/<audio>`，默认 `true` |
 | `autostart` | bool | 开机自启（HKCU Run） |
 | `pause` | bool | 暂停：隐藏壁纸窗口，省电 |
+| `display_scope` | string | 壁纸显示范围：`all`（全部，默认）/ `primary`（仅主屏）/ `secondary`（仅副屏，所有非主屏）；未选中的屏幕不创建壁纸窗口 |
+| `pause_on_fullscreen` | bool | 前台窗口铺满某块屏时暂停该屏壁纸，默认 `true`；只停渲染、保留进程，退出全屏约 1s 内恢复 |
 
 运行日志写在同目录 `wall.log`（append，每次启动追加）。
 
@@ -287,6 +290,7 @@ tao 事件循环（主线程，独占全部 HWND/WebView）
 │    └─ wry WebView（自定义协议 wall:// → 本地文件）
 ├─ 设置窗口：普通 tao Window + wry WebView + IPC handler
 ├─ 托盘：tray-icon（菜单事件轮询 → 主线程处理）
+├─ 1s 巡检：前台是否出现铺满某块屏的窗口 → 只暂停那块屏的壁纸（隐藏窗口 + WebView 不可见）
 └─ 5s 巡检：WorkerW 变化 → 重挂；心跳缺失 → 重建
    同时采样本进程 + WebView2 子进程的 CPU/内存，推给壁纸页面（`window.__wallStats`）
 ```

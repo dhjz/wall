@@ -31,7 +31,7 @@ use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tray_icon::TrayIconEvent;
 
-use crate::config::Config;
+use crate::config::{Config, DisplayScope};
 use crate::procstat::Sampler;
 use crate::settings_window::SettingsWindow;
 use crate::wallpaper::WallpaperWindow;
@@ -53,7 +53,7 @@ struct IpcMsg {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
-    value: Option<bool>,
+    value: Option<serde_json::Value>,
 }
 
 fn main() {
@@ -87,7 +87,7 @@ fn main() {
     event_loop.run(move |event, target, control_flow| {
         match event {
             Event::NewEvents(StartCause::Init) => app.boot(target),
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.tick(target),
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.on_timer(target),
             Event::NewEvents(_) => app.pump(),
             Event::UserEvent(UserEvent::Ipc(body)) => app.handle_ipc(body, target),
             Event::UserEvent(UserEvent::Menu(id)) => app.handle_menu(id, target, control_flow),
@@ -101,7 +101,7 @@ fn main() {
         }
 
         if !matches!(*control_flow, ControlFlow::Exit) {
-            *control_flow = ControlFlow::WaitUntil(app.next_tick);
+            *control_flow = ControlFlow::WaitUntil(app.next_deadline());
         }
     });
 }
@@ -127,6 +127,12 @@ struct App {
     settings: Option<SettingsWindow>,
     workerw: isize,
     next_tick: Instant,
+    /// 全屏检测的独立节拍（约 1s），不跟 5s 采样绑在一起。
+    next_fs_check: Instant,
+    /// 当前前台全屏窗口所在的显示器设备名。
+    covered_monitor: Option<String>,
+    /// 最近一次枚举到的显示器总数（设置页据此禁用“仅副屏”）。
+    monitor_count: usize,
     ticks: u64,
     beat: Arc<AtomicU32>,
     beat_waiting: bool,
@@ -136,6 +142,7 @@ struct App {
 
 impl App {
     fn new(cfg: Config, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let now = Instant::now();
         Self {
             cfg,
             proxy,
@@ -143,12 +150,30 @@ impl App {
             wallpapers: Vec::new(),
             settings: None,
             workerw: 0,
-            next_tick: Instant::now() + Duration::from_secs(5),
+            next_tick: now + Duration::from_secs(5),
+            next_fs_check: now + Duration::from_millis(300),
+            covered_monitor: None,
+            monitor_count: 0,
             ticks: 0,
             beat: Arc::new(AtomicU32::new(0)),
             beat_waiting: false,
             stats: Sampler::new(),
             layout: Vec::new(),
+        }
+    }
+
+    fn next_deadline(&self) -> Instant {
+        std::cmp::min(self.next_tick, self.next_fs_check)
+    }
+
+    fn on_timer(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        let now = Instant::now();
+        if now >= self.next_fs_check {
+            self.check_fullscreen();
+            self.next_fs_check = Instant::now() + Duration::from_millis(1000);
+        }
+        if now >= self.next_tick {
+            self.tick(target);
         }
     }
 
@@ -177,7 +202,13 @@ impl App {
         self.spawn_wallpapers(target);
         self.layout = layout_signature(target);
         self.next_tick = Instant::now() + Duration::from_secs(5);
-        log::info!("启动完成，壁纸窗口数 = {}", self.wallpapers.len());
+        self.next_fs_check = Instant::now() + Duration::from_millis(300);
+        log::info!(
+            "启动完成，壁纸窗口数 = {} / 显示器 {}（显示范围 {:?}）",
+            self.wallpapers.len(),
+            self.monitor_count,
+            self.cfg.display_scope
+        );
     }
 
     fn spawn_wallpapers(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
@@ -186,17 +217,27 @@ impl App {
             self.workerw = desktop::find_workerw();
         }
         let monitors: Vec<_> = target.available_monitors().collect();
+        self.monitor_count = monitors.len();
         if monitors.is_empty() {
             log::error!("未枚举到任何显示器");
             return;
         }
+        let primary = target.primary_monitor();
         for monitor in &monitors {
+            let selected = match self.cfg.display_scope {
+                DisplayScope::All => true,
+                DisplayScope::Primary => primary.as_ref().map_or(true, |p| p == monitor),
+                DisplayScope::Secondary => primary.as_ref().map_or(false, |p| p != monitor),
+            };
+            if !selected {
+                continue;
+            }
             match WallpaperWindow::new(target, &self.cfg, monitor, self.workerw) {
                 Ok(w) => self.wallpapers.push(w),
                 Err(e) => log::error!("显示器 {:?} 壁纸创建失败: {e:#}", monitor.name()),
             }
         }
-        self.apply_pause();
+        self.apply_visibility();
     }
 
     fn rebuild(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
@@ -310,7 +351,12 @@ impl App {
             tray::ID_RELOAD => self.rebuild(target),
             tray::ID_PAUSE => {
                 self.cfg.pause = !self.cfg.pause;
-                self.apply_pause();
+                self.apply_visibility();
+                self.persist();
+            }
+            tray::ID_PAUSE_FULLSCREEN => {
+                self.cfg.pause_on_fullscreen = !self.cfg.pause_on_fullscreen;
+                self.check_fullscreen();
                 self.persist();
             }
             tray::ID_MUTE => {
@@ -366,7 +412,7 @@ impl App {
             }
 
             "mute" => {
-                self.cfg.muted = value.unwrap_or(true);
+                self.cfg.muted = value.as_ref().and_then(|v| v.as_bool()).unwrap_or(true);
                 self.apply_mute();
                 self.persist();
                 self.sync_tray();
@@ -374,15 +420,38 @@ impl App {
             }
 
             "pause" => {
-                self.cfg.pause = value.unwrap_or(false);
-                self.apply_pause();
+                self.cfg.pause = value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+                self.apply_visibility();
                 self.persist();
                 self.sync_tray();
                 json!({ "ok": true, "state": self.state_json() })
             }
 
+            "fullscreenPause" => {
+                self.cfg.pause_on_fullscreen =
+                    value.as_ref().and_then(|v| v.as_bool()).unwrap_or(true);
+                self.check_fullscreen();
+                self.persist();
+                self.sync_tray();
+                json!({ "ok": true, "state": self.state_json() })
+            }
+
+            "scope" => {
+                let raw = value.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+                match DisplayScope::parse(raw) {
+                    Some(scope) => {
+                        self.cfg.display_scope = scope;
+                        self.persist();
+                        self.rebuild(target);
+                        self.sync_tray();
+                        json!({ "ok": true, "state": self.state_json() })
+                    }
+                    None => json!({ "ok": false, "error": format!("未知显示范围: {raw}") }),
+                }
+            }
+
             "autostart" => {
-                let want = value.unwrap_or(false);
+                let want = value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
                 match autostart::set(want) {
                     Ok(()) => {
                         self.cfg.autostart = want;
@@ -456,9 +525,31 @@ impl App {
         }
     }
 
-    fn apply_pause(&mut self) {
+    /// 每约 1s 检查一次前台是否出现铺满某块屏的窗口；只在状态变化时动窗口。
+    fn check_fullscreen(&mut self) {
+        let next = if self.cfg.pause_on_fullscreen {
+            desktop::fullscreen_monitor()
+        } else {
+            None
+        };
+        if next == self.covered_monitor {
+            return;
+        }
+        log::debug!("全屏检测: {:?} -> {:?}", self.covered_monitor, next);
+        self.covered_monitor = next;
+        self.apply_visibility();
+    }
+
+    /// 最终可见性 = 未手动暂停 && 未被全屏应用盖住（只作用于当前有壁纸窗口的屏）。
+    fn apply_visibility(&mut self) {
+        let covered = self.covered_monitor.clone();
+        let auto_pause = self.cfg.pause_on_fullscreen;
         for w in &self.wallpapers {
-            w.set_visible(!self.cfg.pause);
+            let is_covered = auto_pause
+                && covered
+                    .as_deref()
+                    .map_or(false, |name| w.covers_monitor(name));
+            w.set_paused(self.cfg.pause || is_covered);
         }
     }
 
@@ -539,6 +630,9 @@ impl App {
             "muted": self.cfg.muted,
             "autostart": self.cfg.autostart,
             "pause": self.cfg.pause,
+            "pauseOnFullscreen": self.cfg.pause_on_fullscreen,
+            "displayScope": self.cfg.display_scope,
+            "monitorCount": self.monitor_count,
             "version": env!("CARGO_PKG_VERSION"),
             "root": config::wallpapers_dir().display().to_string(),
             "wallpapers": config::list_wallpapers(),

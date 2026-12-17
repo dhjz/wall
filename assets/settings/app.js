@@ -6,6 +6,8 @@
     version: document.getElementById('version'),
     mute: document.getElementById('sw-mute'),
     pause: document.getElementById('sw-pause'),
+    fullscreen: document.getElementById('sw-fullscreen'),
+    scope: document.getElementById('sel-scope'),
     autostart: document.getElementById('sw-autostart'),
     reload: document.getElementById('btn-reload'),
     folder: document.getElementById('btn-folder'),
@@ -18,6 +20,9 @@
     muted: true,
     autostart: false,
     pause: false,
+    pauseOnFullscreen: true,
+    displayScope: 'all',
+    monitorCount: 0,
     wallpapers: [],
     root: '',
     version: '',
@@ -68,7 +73,16 @@
     el.root.textContent = state.root || '-';
     el.mute.checked = !!state.muted;
     el.pause.checked = !!state.pause;
+    el.fullscreen.checked = state.pauseOnFullscreen !== false;
     el.autostart.checked = !!state.autostart;
+
+    const noSecondary = Number(state.monitorCount || 0) < 2;
+    const secOpt = el.scope.querySelector('option[value="secondary"]');
+    if (secOpt) {
+      secOpt.disabled = noSecondary;
+      secOpt.textContent = noSecondary ? '仅副屏（无副屏）' : '仅副屏';
+    }
+    el.scope.value = state.displayScope || 'all';
 
     const list = Array.isArray(state.wallpapers) ? state.wallpapers : [];
     el.grid.innerHTML = '';
@@ -122,6 +136,8 @@
 
   el.mute.addEventListener('change', () => send('mute', { value: el.mute.checked }));
   el.pause.addEventListener('change', () => send('pause', { value: el.pause.checked }));
+  el.fullscreen.addEventListener('change', () => send('fullscreenPause', { value: el.fullscreen.checked }));
+  el.scope.addEventListener('change', () => send('scope', { value: el.scope.value }));
   el.autostart.addEventListener('change', () => send('autostart', { value: el.autostart.checked }));
   el.reload.addEventListener('click', () => send('reload'));
   el.folder.addEventListener('click', () => send('openFolder'));

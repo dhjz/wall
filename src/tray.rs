@@ -16,6 +16,7 @@ const TRAY_ICON_SIZE: u32 = 64;
 pub const ID_OPEN: &str = "open";
 pub const ID_RELOAD: &str = "reload";
 pub const ID_PAUSE: &str = "pause";
+pub const ID_PAUSE_FULLSCREEN: &str = "pause_fullscreen";
 pub const ID_MUTE: &str = "mute";
 pub const ID_AUTOSTART: &str = "autostart";
 pub const ID_FOLDER: &str = "folder";
@@ -30,6 +31,7 @@ pub struct Tray {
     /// 菜单项本身也要持有：`Submenu` 里存的只是 Rc，丢了它勾选状态就没法更新。
     wallpaper_items: RefCell<Vec<CheckMenuItem>>,
     pause: CheckMenuItem,
+    pause_fullscreen: CheckMenuItem,
     mute: CheckMenuItem,
     autostart: CheckMenuItem,
 }
@@ -43,6 +45,13 @@ pub fn create(cfg: &Config) -> Result<Tray> {
     let wallpaper_items = RefCell::new(Vec::new());
     fill_wallpapers(&wallpaper_menu, &wallpaper_items, cfg);
     let pause = CheckMenuItem::with_id(ID_PAUSE, "暂停壁纸", true, cfg.pause, None);
+    let pause_fullscreen = CheckMenuItem::with_id(
+        ID_PAUSE_FULLSCREEN,
+        "全屏时暂停壁纸",
+        true,
+        cfg.pause_on_fullscreen,
+        None,
+    );
     let mute = CheckMenuItem::with_id(ID_MUTE, "静音", true, cfg.muted, None);
     let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "开机自启", true, cfg.autostart, None);
     let folder = MenuItem::with_id(ID_FOLDER, "打开壁纸目录", true, None);
@@ -53,6 +62,7 @@ pub fn create(cfg: &Config) -> Result<Tray> {
     menu.append(&reload)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&pause)?;
+    menu.append(&pause_fullscreen)?;
     menu.append(&mute)?;
     menu.append(&autostart)?;
     menu.append(&PredefinedMenuItem::separator())?;
@@ -70,6 +80,7 @@ pub fn create(cfg: &Config) -> Result<Tray> {
         wallpaper_menu,
         wallpaper_items,
         pause,
+        pause_fullscreen,
         mute,
         autostart,
     })
@@ -81,6 +92,7 @@ impl Tray {
     /// 只在托盘/设置页操作后调用，不是每 tick 都跑，重建子菜单的开销可以忽略。
     pub fn sync(&self, cfg: &Config) {
         self.pause.set_checked(cfg.pause);
+        self.pause_fullscreen.set_checked(cfg.pause_on_fullscreen);
         self.mute.set_checked(cfg.muted);
         self.autostart.set_checked(cfg.autostart);
         fill_wallpapers(&self.wallpaper_menu, &self.wallpaper_items, cfg);

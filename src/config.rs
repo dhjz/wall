@@ -8,6 +8,35 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// 壁纸显示在哪些显示器上。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayScope {
+    /// 全部显示器（默认）。
+    All,
+    /// 仅主显示器。
+    Primary,
+    /// 仅副显示器（所有非主屏）。
+    Secondary,
+}
+
+impl Default for DisplayScope {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+impl DisplayScope {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "primary" => Some(Self::Primary),
+            "secondary" => Some(Self::Secondary),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// 当前壁纸包 id（`assets/wallpapers/<id>/`）
@@ -22,6 +51,12 @@ pub struct Config {
     /// 暂停壁纸渲染（隐藏窗口，省电）
     #[serde(default)]
     pub pause: bool,
+    /// 壁纸显示范围：全部 / 仅主屏 / 仅副屏。
+    #[serde(default)]
+    pub display_scope: DisplayScope,
+    /// 前台有全屏应用时，暂停它所在屏幕的壁纸（默认开启）。
+    #[serde(default = "default_true")]
+    pub pause_on_fullscreen: bool,
 }
 
 fn default_wallpaper() -> String {
@@ -39,6 +74,8 @@ impl Default for Config {
             muted: true,
             autostart: false,
             pause: false,
+            display_scope: DisplayScope::All,
+            pause_on_fullscreen: true,
         }
     }
 }

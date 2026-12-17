@@ -2,5 +2,7 @@
   "wallpaper": "demo-neon",
   "muted": true,
   "autostart": false,
-  "pause": false
+  "pause": false,
+  "display_scope": "all",
+  "pause_on_fullscreen": true
 }

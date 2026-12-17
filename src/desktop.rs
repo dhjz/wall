@@ -50,6 +50,26 @@ const SW_SHOW: i32 = 5;
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
 const HWND_BOTTOM: Hwnd = 1;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// MONITORINFOEXW。
+#[repr(C)]
+struct MonitorInfoExW {
+    cbSize: u32,
+    rcMonitor: WinRect,
+    rcWork: WinRect,
+    dwFlags: u32,
+    szDevice: [u16; 32],
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -77,6 +97,14 @@ extern "system" {
     ) -> i32;
     fn ShowWindow(hWnd: Hwnd, nCmdShow: i32) -> i32;
     fn IsWindow(hWnd: Hwnd) -> i32;
+    fn IsWindowVisible(hWnd: Hwnd) -> i32;
+    fn IsIconic(hWnd: Hwnd) -> i32;
+    fn GetForegroundWindow() -> Hwnd;
+    fn GetWindowRect(hWnd: Hwnd, lpRect: *mut WinRect) -> i32;
+    fn GetClassNameW(hWnd: Hwnd, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    fn GetWindowThreadProcessId(hWnd: Hwnd, lpdwProcessId: *mut u32) -> u32;
+    fn MonitorFromWindow(hWnd: Hwnd, dwFlags: u32) -> isize;
+    fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut MonitorInfoExW) -> i32;
     fn SendMessageTimeoutW(
         hWnd: Hwnd,
         Msg: u32,
@@ -95,6 +123,7 @@ extern "system" {
 extern "system" {
     fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: i32, lpName: *const u16) -> isize;
     fn GetLastError() -> u32;
+    fn GetCurrentProcessId() -> u32;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -260,5 +289,72 @@ pub fn show(hwnd: Hwnd, visible: bool) {
     }
     unsafe {
         ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+fn class_name(hwnd: Hwnd) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: 缓冲区长度与传入的 nMaxCount 一致。
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+/// 当前前台窗口铺满它所在显示器时，返回该显示器的设备名（如 `\\.\DISPLAY1`）。
+///
+/// 只认铺满整个显示器的前台窗口；普通最大化窗口会留出任务栏，不算。
+/// 桌面/任务栏和 wall 自己的窗口不算，避免误暂停。
+pub fn fullscreen_monitor() -> Option<String> {
+    // SAFETY: 所有 Win32 输出都写到本函数栈上的结构体/缓冲区；句柄只读不持有。
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == 0 || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+            return None;
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid != 0 && pid == GetCurrentProcessId() {
+            return None;
+        }
+
+        let class = class_name(fg);
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return None;
+        }
+
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if hmon == 0 {
+            return None;
+        }
+        let mut info: MonitorInfoExW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MonitorInfoExW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) == 0 {
+            return None;
+        }
+
+        let mut wr = WinRect::default();
+        if GetWindowRect(fg, &mut wr) == 0 {
+            return None;
+        }
+        let m = info.rcMonitor;
+        if wr.left > m.left || wr.top > m.top || wr.right < m.right || wr.bottom < m.bottom {
+            return None;
+        }
+
+        let end = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        if end == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&info.szDevice[..end]))
     }
 }

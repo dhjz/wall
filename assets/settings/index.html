@@ -48,6 +48,20 @@
         </label>
 
         <label class="row">
+          <span>全屏时暂停<small>前台全屏应用所在的屏幕停止渲染，副屏照常</small></span>
+          <input type="checkbox" id="sw-fullscreen" class="switch" />
+        </label>
+
+        <div class="row">
+          <span>显示范围<small>未选中的屏幕不创建壁纸窗口</small></span>
+          <select id="sel-scope" class="select">
+            <option value="all">全部屏幕</option>
+            <option value="primary">仅主屏</option>
+            <option value="secondary">仅副屏</option>
+          </select>
+        </div>
+
+        <label class="row">
           <span>开机自启<small>只写当前用户注册表，免管理员</small></span>
           <input type="checkbox" id="sw-autostart" class="switch" />
         </label>
